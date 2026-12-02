@@ -567,6 +567,128 @@ func talk(_ frames: [Frame], text: String) {
     live { $0.f0 = 0; $0.f1 = 0; $0.f2 = 0 }
 }
 
+// MARK: - Chime and sound files
+
+/// One struck bell note: a bright tone that decays, with a low knock at the strike so you feel it.
+func bell(_ f: Double, seconds: Double, level: Float = 1) {
+    let start = mach_absolute_time()
+    var t = 0.0
+    while t < seconds && !stopRequested {
+        let seg = max(1, (0.02 * f).rounded()) / f
+        let decay = exp(-t / (seconds * 0.35))
+        let knock = 0.9 * exp(-t / 0.035)
+        play([(f, 1), (f * 2, 0.2), (150, knock)], ms: seg * 1000, level: Float(Double(level) * decay))
+        t += seg
+        waitUntil(start + UInt64(t * ticksPerSecond))
+    }
+}
+
+/// --chime: a two-note doorbell, high then low.
+func chime() {
+    bell(hz("E6"), seconds: 0.45)
+    bell(hz("C6"), seconds: 0.9)
+}
+
+/// --buzz: a phone's vibrate pattern, two long low buzzes. Felt under a hand, heard on a table.
+func buzz() {
+    for (i, length) in [0.4, 0.4].enumerated() where !stopRequested {
+        if i > 0 { usleep(200_000) }
+        let f = 170.0
+        let start = mach_absolute_time()
+        var t = 0.0
+        while t < length && !stopRequested {
+            let seg = max(1, (0.02 * f).rounded()) / f
+            play([(f, 1)], ms: seg * 1000, level: 1)
+            t += seg
+            waitUntil(start + UInt64(t * ticksPerSecond))
+        }
+    }
+}
+
+/// A slice of a sound file: its strongest one or two pitches and how loud it is.
+struct Peak { var tones: [(hz: Double, amp: Double)]; var level: Float }
+
+/// --file: decode any sound file macOS can read, then follow its strongest pitches 100 frames a second.
+/// Unlike speech, alert sounds are mostly pure tones, so the motor plays the tones themselves.
+func renderFile(_ path: String) -> [Peak] {
+    let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+    guard let file = try? AVAudioFile(forReading: url) else {
+        fail("It couldn't open \"\(path)\" as a sound file.", headline: "nospeaker can't play that file.", code: 66)
+    }
+    let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false)!
+    guard let input = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)),
+          (try? file.read(into: input)) != nil, let conv = AVAudioConverter(from: file.processingFormat, to: target) else {
+        fail("It couldn't read the sound in \"\(path)\".", headline: "nospeaker can't play that file.", code: 66)
+    }
+    let outCap = AVAudioFrameCount(Double(input.frameLength) * sampleRate / file.processingFormat.sampleRate) + 1024
+    let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: outCap)!
+    var fed = false
+    var err: NSError?
+    conv.convert(to: output, error: &err) { _, status in
+        if fed { status.pointee = .endOfStream; return nil }
+        fed = true; status.pointee = .haveData; return input
+    }
+    guard err == nil, let ch = output.floatChannelData?[0] else {
+        fail("It couldn't convert the sound in \"\(path)\".", headline: "nospeaker can't play that file.", code: 66)
+    }
+    let x = Array(UnsafeBufferPointer(start: ch, count: Int(output.frameLength)))
+
+    let n = 512, hopN = Int(hop * sampleRate)
+    let binHz = sampleRate / Double(n)
+    let lo = Int(100 / binHz), hi = Int(4000 / binHz)
+    let hann = (0..<n).map { 0.5 - 0.5 * cos(2 * .pi * Double($0) / Double(n - 1)) }
+    var raw: [(tones: [(hz: Double, amp: Double)], rms: Double)] = []
+    var i = 0
+    while i + n <= x.count {
+        var rms = 0.0
+        for k in 0..<n { rms += Double(x[i + k]) * Double(x[i + k]) }
+        rms = sqrt(rms / Double(n))
+        var mag = [Double](repeating: 0, count: hi + 2)
+        for b in (lo - 1)...(hi + 1) {
+            var re = 0.0, im = 0.0
+            let w = 2 * Double.pi * Double(b) / Double(n)
+            for k in 0..<n { let v = Double(x[i + k]) * hann[k]; re += v * cos(w * Double(k)); im -= v * sin(w * Double(k)) }
+            mag[b] = sqrt(re * re + im * im)
+        }
+        // Local maxima, strongest first, refined between bins with a parabola.
+        var peaks: [(hz: Double, amp: Double)] = []
+        for b in lo...hi where mag[b] > mag[b - 1] && mag[b] >= mag[b + 1] {
+            let a = mag[b - 1], c = mag[b], d = mag[b + 1]
+            let shift = (a - 2 * c + d) == 0 ? 0 : 0.5 * (a - d) / (a - 2 * c + d)
+            peaks.append(((Double(b) + shift) * binHz, c))
+        }
+        peaks.sort { $0.amp > $1.amp }
+        var tones = Array(peaks.prefix(2))
+        if tones.count == 2 && tones[1].amp < tones[0].amp * 0.3 { tones.removeLast() }
+        raw.append((tones, rms))
+        i += hopN
+    }
+    let loudest = max(raw.map(\.rms).max() ?? 0, 1e-9)
+    var out = raw.map { r -> Peak in
+        let rel = r.rms / loudest
+        return Peak(tones: r.tones, level: rel < 0.03 ? 0 : Float(min(1, pow(rel, 0.6))))
+    }
+    while let first = out.first, first.level == 0 { out.removeFirst() }
+    while let last = out.last, last.level == 0 { out.removeLast() }
+    return out
+}
+
+func playFile(_ peaks: [Peak]) {
+    let total = Double(peaks.count) * hop
+    let start = mach_absolute_time()
+    var t = 0.0
+    while t < total && !stopRequested {
+        let p = peaks[min(peaks.count - 1, Int(t / hop))]
+        var step = 0.005
+        if p.level > 0, let f = p.tones.first?.hz {
+            step = max(1, (0.01 * f).rounded()) / f
+            play(p.tones, ms: step * 1000, level: p.level)
+        }
+        t += step
+        waitUntil(start + UInt64(t * ticksPerSecond))
+    }
+}
+
 /// An original hook in the motor's loudest, cleanest octave, with scoops, glides and vibrato.
 let rollNotes = ["C7", "A6", "G6", "E6", "C6", "A5"]
 func sing() {
@@ -1562,6 +1684,9 @@ if flag("--help") || flag("-h") {
       --plain                           no visuals
       --external                        play through an external Magic Trackpad
       --transpose -2                    retune every tone, in semitones (default -2 with --external)
+      --chime                           a two-note doorbell (ding-dong)
+      --buzz                            a phone's vibrate pattern
+      --file /System/Library/Sounds/Glass.aiff   play a sound file's tones (alert sounds work best)
 
     Mute your Mac: it still talks. Put it on a table, and keep your hands off the trackpad until it asks.
     a90.com · x.com/codycollier
@@ -1576,6 +1701,9 @@ if let v = voiceName, !voiceExists(v) {
 applyTheme(light: !flag("--dark"))
 let plain = flag("--plain")
 let wantsSweep = flag("--sweep")
+let wantsChime = flag("--chime")
+let wantsBuzz = flag("--buzz")
+let soundFile = option("--file", example: "/System/Library/Sounds/Glass.aiff")
 preferExternal = flag("--external")
 toneShift = pow(2.0, (numOption("--transpose", example: "-2") ?? (preferExternal ? -2 : 0)) / 12)
 if let unknown = args.first(where: { $0.hasPrefix("-") }) { usageError("\"\(unknown)\" isn't an option.") }
@@ -1587,9 +1715,12 @@ atexit { restoreTerminal() }
 motor = openMotor()
 motorPointer = Unmanaged.passUnretained(motor! as AnyObject).toOpaque()
 
-if wantsSweep || !args.isEmpty {
+if wantsSweep || wantsChime || wantsBuzz || soundFile != nil || !args.isEmpty {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
     if wantsSweep { print("sweeping 100 Hz → 4 kHz…"); sweep(seconds: 5) }
+    if wantsBuzz { buzz() }
+    if wantsChime { chime() }
+    if let soundFile { playFile(renderFile(soundFile)) }
     if !args.isEmpty {
         let text = args.joined(separator: " ")
         let frames = render(text)
