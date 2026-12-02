@@ -8,6 +8,8 @@ even with the Mac muted.
 > make the trackpad's motor talk. BuzzTrackPad is an independent fork and is not affiliated with or endorsed
 > by the original author. The original README is kept at [docs/nospeaker-README.md](docs/nospeaker-README.md).
 
+BuzzTrackPad is developed by Temphra Inc.
+
 ## Status
 
 Early. Today it is the `nospeaker` command-line program plus three options added here:
